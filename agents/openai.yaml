@@ -1,0 +1,6 @@
+interface:
+  display_name: "个人投资分析师"
+  short_description: "双语三表 DCF Excel 与 IBKR 全生命周期持仓成本分析"
+  default_prompt: "使用 $personal-investment-analyst 分析一家公司；普通经营公司的 DCF 默认生成英文在上、中文在下的三表联动 Excel，并在涉及我的持仓时核验 IBKR 开户以来的完整现金流。"
+policy:
+  allow_implicit_invocation: true
