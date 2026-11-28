@@ -113,4 +113,35 @@ Checks 页每行使用 Check、Expected、Actual、Difference、Tolerance、Stat
 
 交付前还必须扫描 `#REF!`、`#DIV/0!`、`#VALUE!`、`#NAME?`、`#N/A`，检查关键公式、渲染所有工作表并修复裁切、重叠和不可读格式。
 
+工具链说明（与平台无关）：
+
+- `openpyxl` 只写入公式、不计算结果，直接读取会得到公式文本或空缓存值，**不能据此完成错误值扫描**。先用 LibreOffice 无界面模式重算（例如 `soffice --headless --convert-to xlsx --outdir <recalc_dir> model.xlsx`），再以 `openpyxl.load_workbook(path, data_only=True)` 扫描重算后的副本；交付原始公式版本。
+- 视觉复核：`soffice --headless --convert-to pdf model.xlsx` 后逐页检查；平台能读取图片/PDF 时查看渲染结果，否则在报告中写明“未完成视觉复核”。
+- 平台提供电子表格/xlsx Skill（如 Claude 的 xlsx Skill）时，优先使用其重算与校验脚本。
+- 既无重算引擎也无法安装时，Checks 总状态最多为 `PASS WITH WARNINGS`，并在 Cover 写明“公式未经计算引擎验证”。
+
 无法通过强制检查时，不得称为“完整三表联动模型”；应继续修复，或在工作簿和报告中显著标为不完整草稿。公司特定的收入、利润率、CapEx、Risk-Free Rate、g、WACC 和 ADR 换算只是该模型的假设或事实，不得写成 Skill 的通用默认值。
+
+## 8. 审计载荷 JSON（供 `validate_dcf_model_contract.py`）
+
+从完成的工作簿汇总以下字段（日期均为 `YYYY-MM-DD`，比率用小数，如 `0.095`）。缺失的布尔项按 `false` 处理，通常会导致 `FAIL`。
+
+| 字段 | 含义 |
+|---|---|
+| `analysis_run_date`、`valuation_date` | 运行日、估值日；估值日不得晚于运行日 |
+| `fiscal_year_end` | 估值日所在财年的财年末；与估值日不同即视为中期估值 |
+| `latest_filing_date`、`latest_reported_period_end`、`latest_reported_balance_sheet_date` | 已确认的最新财报披露日、报告期末、模型所用资产负债表日；披露日不得晚于估值日（防前视） |
+| `latest_filing_verified_online`、`latest_filing_source_url`、`financial_data_retrieved_at`、`newer_filing_available` | 最新财报在线核验证据 |
+| `reported_to_valuation_bridge`、`post_valuation_stub`、`stub_only_in_dcf`、`date_based_discounting`、`periods_non_overlapping` | 中期估值必需，均需为 `true` |
+| `full_year_and_stub_double_counted` | 必须为 `false` |
+| `history_fiscal_years`、`history_quarters`、`historical_data_limit_disclosed` | 不足 5 年/8 季且未披露则 `FAIL` |
+| `accounting_framework_consistent`、`parent_net_income_used_for_eps`、`nci_reconciled`、`eps_reconciliation_difference`、`eps_reconciliation_tolerance` | 会计口径与 EPS 对账 |
+| `dividends_paid_source_type` | `cash_flow_statement` / `cash_disbursement` / `verified_cash_flow` / `unavailable_disclosed` |
+| `nwc_mapping_consistent`、`cash_roll_forward_tied`、`hidden_plug`、`cash_reasonableness_warning`、`cash_reasonableness_explained` | 三表勾稽与现金合理性 |
+| `calculated_wacc`、`selected_wacc`、`risk_overlay`、`risk_overlay_documented`、`wacc_tolerance`（可选） | WACC 构建；`selected = calculated + overlay` |
+| `terminal_growth`、`terminal_value_to_ev`、`terminal_economics_consistent` | 终值；`terminal_growth` 必须小于 `selected_wacc` |
+| `price_snapshot` | `{date, time, timezone, source, type}`，`type` 为 `Close`/`Last`/`Delayed` |
+| `current_price`、`base_fair_value`、`discount_premium_label` | 标签须与折价/溢价方向一致 |
+| `features` | `formula_linked_three_statement`、`bear_base_bull`、`wacc_terminal_growth_sensitivity`、`ufcf`、`mid_year_convention`、`gordon_growth_terminal_value`、`exit_multiple_cross_check` 均为 `true`；ADR/ADS 上市另填 `is_adr: true`、`adr_ratio`（每 ADS 对应普通股数）与 `adr_conversion_checked` |
+
+退出码：`0` = `PASS`/`PASS WITH WARNINGS`，`1` = `FAIL`，`2` = 载荷无法读取。

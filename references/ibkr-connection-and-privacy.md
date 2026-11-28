@@ -11,7 +11,9 @@
 1. 已安装的 IBKR MCP、Plugin 或账户连接器；
 2. 用户本机运行并完成浏览器认证的 IBKR Client Portal Gateway；
 3. 用户自行配置的 IBKR OAuth 接入；
-4. 用户导出的 Activity Statement 或 Flex Query CSV/XML 文件。
+4. 用户导出的 Flex Query XML（用 `scripts/parse_ibkr_flex.py` 转换）或 Activity Statement CSV（按数据完整性第 6 节字段手工整理）。
+
+不同平台的连接方式不同：Claude 通过已连接的 MCP 连接器或桌面端本地 MCP，Antigravity 通过其 MCP 服务器配置，Codex 通过其 MCP/插件配置。以实际可调用的只读工具为准。
 
 不得臆造连接器名称、端点或返回字段。没有可用连接时，说明缺失能力并引导用户导出报表；不得要求用户把密码、双重认证码、私钥或 Token 粘贴到对话中。
 

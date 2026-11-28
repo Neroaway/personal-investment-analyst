@@ -1,40 +1,49 @@
 #!/usr/bin/env python3
-"""Merge IBKR history batches, detect coverage gaps, deduplicate, and calculate cost."""
+"""Merge IBKR history batches, detect coverage gaps, deduplicate, and calculate cost.
+
+Run with ``--help`` for usage. Input: ``trade_batches`` (each with
+coverage_start, coverage_end, trades) plus every top-level field accepted by
+calculate_adjusted_cost.py except history_coverage_start/end.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
-from datetime import date, datetime, timedelta
+from collections import Counter
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Iterable
 
-from calculate_adjusted_cost import calculate_adjusted_cost
+# Make the sibling module importable even under `python -I` or when imported
+# from another working directory (Claude, Antigravity and Codex all differ here).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-
-def _date(value: Any, field: str) -> date:
-    if not value:
-        raise ValueError(f"缺少日期：{field}")
-    try:
-        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).date()
-    except ValueError as exc:
-        raise ValueError(f"{field} 必须是 ISO 日期") from exc
+from calculate_adjusted_cost import calculate_adjusted_cost, normalize_side, parse_date  # noqa: E402
 
 
 def _trade_key(trade: dict[str, Any]) -> tuple[Any, ...]:
     execution_id = trade.get("execution_id") or trade.get("trade_id")
     if execution_id:
         return ("id", str(execution_id))
+    try:
+        side = normalize_side(trade.get("side"))
+    except ValueError:
+        side = str(trade.get("side", "")).upper()
+    try:
+        trade_date = parse_date(trade.get("date"), "trade.date").isoformat()
+    except ValueError:
+        trade_date = str(trade.get("date"))
     return (
         "composite",
-        trade.get("date"),
+        trade_date,
         str(trade.get("symbol", "")).upper(),
-        str(trade.get("side", "")).upper(),
+        side,
         str(trade.get("quantity")),
         str(trade.get("price")),
         str(trade.get("commission", 0)),
-        str(trade.get("currency", "")),
+        str(trade.get("currency", "")).upper(),
     )
 
 
@@ -45,25 +54,40 @@ def reconcile_history(bundle: dict[str, Any]) -> dict[str, Any]:
 
     intervals: list[tuple[date, date]] = []
     merged: list[dict[str, Any]] = []
-    seen_from_batch: dict[tuple[Any, ...], int] = {}
+    seen_ids: set[tuple[Any, ...]] = set()
+    # Composite keys cannot tell two genuine identical fills apart, so the merged
+    # count for each composite key is the maximum count seen in any single batch.
+    composite_kept: Counter[tuple[Any, ...]] = Counter()
     duplicates_removed = 0
     used_composite_key = False
+    out_of_window: list[str] = []
 
     for batch_index, batch in enumerate(batches):
-        start = _date(batch.get("coverage_start"), "trade_batch.coverage_start")
-        end = _date(batch.get("coverage_end"), "trade_batch.coverage_end")
+        start = parse_date(batch.get("coverage_start"), "trade_batch.coverage_start")
+        end = parse_date(batch.get("coverage_end"), "trade_batch.coverage_end")
         if end < start:
             raise ValueError("trade_batch.coverage_end 早于 coverage_start")
         intervals.append((start, end))
+        batch_composite: Counter[tuple[Any, ...]] = Counter()
         for trade in batch.get("trades") or []:
+            trade_date = parse_date(trade.get("date"), "trade.date")
+            if not start <= trade_date <= end:
+                out_of_window.append(f"batch {batch_index}: {trade_date.isoformat()}")
             key = _trade_key(trade)
-            used_composite_key = used_composite_key or key[0] == "composite"
-            previous_batch = seen_from_batch.get(key)
-            if previous_batch is not None and previous_batch != batch_index:
-                duplicates_removed += 1
+            if key[0] == "id":
+                if key in seen_ids:
+                    duplicates_removed += 1
+                    continue
+                seen_ids.add(key)
+                merged.append(trade)
                 continue
-            seen_from_batch[key] = batch_index
-            merged.append(trade)
+            used_composite_key = True
+            batch_composite[key] += 1
+            if batch_composite[key] > composite_kept[key]:
+                composite_kept[key] += 1
+                merged.append(trade)
+            else:
+                duplicates_removed += 1
 
     intervals.sort()
     collapsed: list[list[date]] = []
@@ -83,10 +107,11 @@ def reconcile_history(bundle: dict[str, Any]) -> dict[str, Any]:
         )
 
     payload = {key: value for key, value in bundle.items() if key != "trade_batches"}
-    payload["trades"] = sorted(merged, key=lambda item: str(item.get("date", "")))
+    payload["trades"] = sorted(merged, key=lambda item: parse_date(item.get("date"), "trade.date"))
     payload["history_coverage_start"] = collapsed[0][0].isoformat()
     payload["history_coverage_end"] = collapsed[-1][1].isoformat()
-    payload["history_has_gaps"] = bool(gaps)
+    # A gap the caller already knows about must never be cleared by the merge.
+    payload["history_has_gaps"] = bool(gaps) or bool(bundle.get("history_has_gaps", False))
     calculation = calculate_adjusted_cost(payload)
 
     reconciliation = {
@@ -99,9 +124,12 @@ def reconcile_history(bundle: dict[str, Any]) -> dict[str, Any]:
             {"start": start.isoformat(), "end": end.isoformat()} for start, end in collapsed
         ],
         "coverage_gaps": gaps,
+        "trades_outside_batch_window": out_of_window,
     }
     if used_composite_key:
-        calculation["warnings"].append("部分交易无 execution_id，跨批次去重使用组合键")
+        calculation["warnings"].append("部分交易无 execution_id，跨批次去重使用组合键（按单批次最大出现次数保留）")
+    if out_of_window:
+        calculation["warnings"].append("部分交易日期不在其所属批次的覆盖区间内，请核对批次 coverage_start/end")
     return {"reconciliation": reconciliation, "calculation": calculation}
 
 
@@ -113,7 +141,7 @@ def _load(path: str) -> dict[str, Any]:
 
 
 def main(argv: Iterable[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="合并并对账分段获取的 IBKR 历史")
+    parser = argparse.ArgumentParser(description="合并并对账分段获取的 IBKR 历史，然后计算生命周期成本")
     parser.add_argument("input", help="批次 JSON 文件；使用 - 从 stdin 读取")
     parser.add_argument("--pretty", action="store_true", help="格式化 JSON 输出")
     args = parser.parse_args(argv)

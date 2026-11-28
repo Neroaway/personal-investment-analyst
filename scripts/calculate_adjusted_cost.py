@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Calculate IBKR lifetime adjusted cost from normalized JSON input.
 
-The script performs no network access. It deliberately requires explicit coverage
-and completeness assertions before labeling a result Level A or B.
+The script performs no network access and uses only the Python standard
+library. It deliberately requires explicit coverage and completeness
+assertions before labeling a result Level A or B.
+
+Run with ``--help`` for usage. Input contract: see
+references/ibkr-data-completeness.md, section 6.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
@@ -18,32 +23,55 @@ from typing import Any, Iterable
 
 ZERO = Decimal("0")
 MONEY_QUANT = Decimal("0.000001")
+# gross_amount 与 quantity × price 的相对差异超过该比例时提示可能已含佣金
+GROSS_MISMATCH_RATIO = Decimal("0.005")
+_COMPACT_DATE = re.compile(r"^(\d{4})(\d{2})(\d{2})$")
 
 
 def _decimal(value: Any, field: str, default: Decimal | None = None) -> Decimal:
     if value is None and default is not None:
         return default
     try:
-        return Decimal(str(value))
+        return Decimal(str(value).replace(",", "").strip())
     except (InvalidOperation, ValueError, TypeError) as exc:
         raise ValueError(f"{field} 必须是数值，收到 {value!r}") from exc
 
 
-def _date(value: Any, field: str) -> date:
-    if not value:
+def parse_date(value: Any, field: str) -> date:
+    """Parse ISO and common IBKR date spellings into a date.
+
+    Accepts ``2024-03-18``, ``2024-03-18T09:30:00Z``, ``20240318``,
+    ``20240318;093000`` (Flex Query), and ``2024-03-18, 09:30:00``
+    (Activity Statement CSV).
+    """
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if value in (None, ""):
         raise ValueError(f"缺少必填日期字段：{field}")
     text = str(value).strip()
+    head = re.split(r"[;,\sT]", text, maxsplit=1)[0]
+    compact = _COMPACT_DATE.match(head)
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00")).date()
-    except ValueError:
-        try:
-            return date.fromisoformat(text[:10])
-        except ValueError as exc:
-            raise ValueError(f"{field} 必须是 ISO 日期，收到 {value!r}") from exc
+        if compact:
+            return date(int(compact.group(1)), int(compact.group(2)), int(compact.group(3)))
+        return date.fromisoformat(head[:10])
+    except ValueError as exc:
+        raise ValueError(f"{field} 必须是 ISO 或 IBKR 日期格式，收到 {value!r}") from exc
 
 
 def _optional_date(value: Any, field: str) -> date | None:
-    return None if value in (None, "") else _date(value, field)
+    return None if value in (None, "") else parse_date(value, field)
+
+
+def normalize_side(value: Any) -> str:
+    side = str(value or "").strip().upper()
+    if side in {"BUY", "BOT", "B"}:
+        return "BUY"
+    if side in {"SELL", "SLD", "S"}:
+        return "SELL"
+    raise ValueError(f"不支持的 side：{value!r}")
 
 
 def _symbol_matches(record: dict[str, Any], symbol: str | None) -> bool:
@@ -54,7 +82,7 @@ def _fx(record: dict[str, Any], base_currency: str, warnings: list[str]) -> Deci
     currency = str(record.get("currency") or base_currency).upper()
     if currency == base_currency:
         return _decimal(record.get("fx_rate_to_base", 1), "fx_rate_to_base")
-    if record.get("fx_rate_to_base") is None:
+    if record.get("fx_rate_to_base") in (None, ""):
         raise ValueError(
             f"{currency} 记录缺少 fx_rate_to_base；不得用当前汇率替代历史逐笔汇率"
         )
@@ -63,12 +91,40 @@ def _fx(record: dict[str, Any], base_currency: str, warnings: list[str]) -> Deci
     return rate
 
 
-def _gross_amount(record: dict[str, Any], quantity: Decimal, price: Decimal) -> Decimal:
-    if record.get("gross_amount") is not None:
-        return abs(_decimal(record["gross_amount"], "gross_amount"))
-    if record.get("cash_flow") is not None:
-        return abs(_decimal(record["cash_flow"], "cash_flow"))
-    return abs(quantity * price)
+def _commission_fx(
+    trade: dict[str, Any], trade_fx: Decimal, base_currency: str
+) -> Decimal:
+    trade_currency = str(trade.get("currency") or base_currency).upper()
+    commission_currency = str(trade.get("commission_currency") or trade_currency).upper()
+    if trade.get("commission_fx_rate_to_base") not in (None, ""):
+        return _decimal(trade["commission_fx_rate_to_base"], "commission_fx_rate_to_base")
+    if commission_currency == trade_currency:
+        return trade_fx
+    if commission_currency == base_currency:
+        return Decimal("1")
+    raise ValueError(
+        f"佣金币种 {commission_currency} 与交易币种 {trade_currency} 和基准币种均不同，"
+        "需提供 commission_fx_rate_to_base"
+    )
+
+
+def _gross_amount(
+    trade: dict[str, Any], quantity: Decimal, price: Decimal, warnings: list[str]
+) -> Decimal:
+    multiplier = abs(_decimal(trade.get("multiplier", 1), "trade.multiplier"))
+    computed = abs(quantity * price * multiplier)
+    raw = trade.get("gross_amount")
+    if raw is None:
+        raw = trade.get("cash_flow")
+    if raw is None:
+        return computed
+    gross = abs(_decimal(raw, "trade.gross_amount"))
+    if computed > ZERO and abs(gross - computed) > max(Decimal("0.01"), computed * GROSS_MISMATCH_RATIO):
+        warnings.append(
+            f"{trade.get('date')} {trade.get('symbol', '')} 的 gross_amount 与 quantity×price 差异超过 0.5%；"
+            "请确认 gross_amount 未包含佣金（如 IBKR netCash），否则佣金会被重复计算"
+        )
+    return gross
 
 
 def _position_quantity(position: Any) -> Decimal:
@@ -87,32 +143,46 @@ def _json_number(value: Decimal | None) -> float | None:
     return float(value.quantize(MONEY_QUANT, rounding=ROUND_HALF_UP))
 
 
-def _sorted_events(
-    trades: list[dict[str, Any]], actions: list[dict[str, Any]]
-) -> list[tuple[date, int, dict[str, Any]]]:
-    events: list[tuple[date, int, dict[str, Any]]] = []
-    for trade in trades:
-        events.append((_date(trade.get("date"), "trade.date"), 0, trade))
-    for action in actions:
-        events.append((_date(action.get("date"), "corporate_action.date"), 1, action))
-    return sorted(events, key=lambda item: (item[0], item[1]))
+def _dividend_net(dividend: dict[str, Any], warnings: list[str]) -> Decimal:
+    if dividend.get("net_amount") is not None:
+        return _decimal(dividend["net_amount"], "dividend.net_amount")
+    raw = dividend.get("cash_flow", dividend.get("amount"))
+    if raw is None:
+        raise ValueError("dividend 必须提供 net_amount，或 amount/cash_flow（可配合 withholding_tax）")
+    amount = _decimal(raw, "dividend.amount")
+    if dividend.get("withholding_tax") is not None:
+        return amount - abs(_decimal(dividend["withholding_tax"], "dividend.withholding_tax"))
+    if dividend.get("is_net") is not True:
+        warnings.append(
+            "部分分红记录只有 amount，未提供 net_amount/withholding_tax/is_net；"
+            "无法确认为税后实际到账，Dividend Adjusted Cost 可能偏低"
+        )
+    return amount
 
 
 def calculate_adjusted_cost(payload: dict[str, Any]) -> dict[str, Any]:
     warnings: list[str] = []
-    inception = _date(payload.get("account_inception_date"), "account_inception_date")
-    as_of = _optional_date(payload.get("as_of_date"), "as_of_date") or date.today()
+    inception = parse_date(payload.get("account_inception_date"), "account_inception_date")
+    as_of = _optional_date(payload.get("as_of_date"), "as_of_date")
+    if as_of is None:
+        as_of = date.today()
+        warnings.append("未提供 as_of_date，已使用脚本运行当日")
     coverage_start = _optional_date(payload.get("history_coverage_start"), "history_coverage_start")
     coverage_end = _optional_date(payload.get("history_coverage_end"), "history_coverage_end")
     symbol = str(payload.get("symbol") or "").upper() or None
     base_currency = str(payload.get("base_currency") or "USD").upper()
     tolerance = abs(_decimal(payload.get("share_tolerance", "0.000001"), "share_tolerance"))
+    allow_short = payload.get("allow_short_positions") is True
 
     all_trades = payload.get("trades") or []
     all_dividends = payload.get("dividends") or []
     all_actions = payload.get("corporate_actions") or []
     if not isinstance(all_trades, list) or not isinstance(all_dividends, list) or not isinstance(all_actions, list):
         raise ValueError("trades、dividends、corporate_actions 必须是数组")
+    if not symbol:
+        symbols = {str(item.get("symbol", "")).upper() for item in all_trades if item.get("symbol")}
+        if len(symbols) > 1:
+            raise ValueError(f"未指定 symbol，但交易中包含多个证券：{sorted(symbols)}")
 
     trades = [item for item in all_trades if _symbol_matches(item, symbol)]
     dividends = [item for item in all_dividends if _symbol_matches(item, symbol)]
@@ -124,58 +194,87 @@ def calculate_adjusted_cost(payload: dict[str, Any]) -> dict[str, Any]:
     sell_cash_inflow = ZERO
     buy_commission = ZERO
     sell_commission = ZERO
+    buy_other_fees = ZERO
+    sell_other_fees = ZERO
 
-    dated_trades: list[tuple[date, dict[str, Any]]] = []
-    for trade in trades:
-        trade_date = _date(trade.get("date"), "trade.date")
-        dated_trades.append((trade_date, trade))
-        side = str(trade.get("side") or "").strip().upper()
-        if side in {"BOT", "B"}:
-            side = "BUY"
-        elif side in {"SLD", "S"}:
-            side = "SELL"
-        if side not in {"BUY", "SELL"}:
-            raise ValueError(f"不支持的 side：{trade.get('side')!r}")
+    # (date, event_type, input_order, signed_share_delta | record)
+    events: list[tuple[date, int, int, Any]] = []
+    trade_dates: list[date] = []
+    for index, trade in enumerate(trades):
+        trade_date = parse_date(trade.get("date"), "trade.date")
+        trade_dates.append(trade_date)
+        side = normalize_side(trade.get("side"))
         quantity = abs(_decimal(trade.get("quantity"), "trade.quantity"))
         price = abs(_decimal(trade.get("price", 0), "trade.price"))
         fx = _fx(trade, base_currency, warnings)
-        gross = _gross_amount(trade, quantity, price) * fx
-        commission = abs(_decimal(trade.get("commission", 0), "trade.commission")) * fx
+        gross = _gross_amount(trade, quantity, price, warnings) * fx
+        commission = abs(_decimal(trade.get("commission", 0), "trade.commission")) * _commission_fx(
+            trade, fx, base_currency
+        )
+        other_fees = abs(_decimal(trade.get("fees", 0), "trade.fees")) * fx
         if side == "BUY":
             total_buy_quantity += quantity
             buy_cash_outflow += gross
             buy_commission += commission
+            buy_other_fees += other_fees
+            events.append((trade_date, 0, index, ("BUY", quantity)))
         else:
             total_sell_quantity += quantity
             sell_cash_inflow += gross
             sell_commission += commission
+            sell_other_fees += other_fees
+            events.append((trade_date, 0, index, ("SELL", quantity)))
+
+    corporate_action_cash = ZERO
+    for index, action in enumerate(actions):
+        action_date = parse_date(action.get("date"), "corporate_action.date")
+        events.append((action_date, 1, index, action))
+        if action.get("cash_amount") is not None:
+            corporate_action_cash += _decimal(action["cash_amount"], "corporate_action.cash_amount") * _fx(
+                action, base_currency, warnings
+            )
 
     net_dividends = ZERO
     for dividend in dividends:
-        fx = _fx(dividend, base_currency, warnings)
-        raw = dividend.get("net_amount", dividend.get("cash_flow", dividend.get("amount")))
-        if raw is None:
-            raise ValueError("dividend 必须提供 net_amount、cash_flow 或 amount")
-        net_dividends += _decimal(raw, "dividend.net_amount") * fx
+        net_dividends += _dividend_net(dividend, warnings) * _fx(dividend, base_currency, warnings)
 
+    # Rebuild shares chronologically. Split ratios also rescale cumulative buy/sell
+    # quantities so that the lifetime average buy price is comparable with today's price.
     reconstructed_shares = ZERO
-    for _, event_type, record in _sorted_events(trades, actions):
+    split_adjusted_buy_quantity = ZERO
+    negative_dates: list[str] = []
+    events.sort(key=lambda item: (item[0], item[1], item[2]))
+    for position, (event_date, event_type, _, record) in enumerate(events):
         if event_type == 0:
-            side = str(record.get("side") or "").strip().upper()
-            quantity = abs(_decimal(record.get("quantity"), "trade.quantity"))
-            reconstructed_shares += quantity if side in {"BUY", "BOT", "B"} else -quantity
+            side, quantity = record
+            if side == "BUY":
+                reconstructed_shares += quantity
+                split_adjusted_buy_quantity += quantity
+            else:
+                reconstructed_shares -= quantity
         elif record.get("ratio") is not None:
-            reconstructed_shares *= _decimal(record["ratio"], "corporate_action.ratio")
+            ratio = _decimal(record["ratio"], "corporate_action.ratio")
+            if ratio <= ZERO:
+                raise ValueError("corporate_action.ratio 必须为正数（如 4:1 拆股填 4，1:10 合股填 0.1）")
+            reconstructed_shares *= ratio
+            split_adjusted_buy_quantity *= ratio
         else:
             adjustment = record.get("share_adjustment", record.get("quantity"))
             if adjustment is None:
-                raise ValueError("corporate_action 必须提供 ratio 或 share_adjustment")
+                if record.get("cash_amount") is None:
+                    raise ValueError("corporate_action 必须提供 ratio、share_adjustment 或 cash_amount")
+                continue
             reconstructed_shares += _decimal(adjustment, "corporate_action.share_adjustment")
+        is_last_of_day = position == len(events) - 1 or events[position + 1][0] != event_date
+        if is_last_of_day and reconstructed_shares < -tolerance:
+            negative_dates.append(event_date.isoformat())
 
     current_shares = _position_quantity(payload.get("current_position"))
     share_difference = reconstructed_shares - current_shares
     shares_reconciled = abs(share_difference) <= tolerance
     total_commission = buy_commission + sell_commission
+    total_other_fees = buy_other_fees + sell_other_fees
+    total_trading_fees = total_commission + total_other_fees
 
     coverage_ok = bool(
         coverage_start
@@ -187,30 +286,51 @@ def calculate_adjusted_cost(payload: dict[str, Any]) -> dict[str, Any]:
     trades_complete = bool(payload.get("trades_complete_since_inception", False)) and coverage_ok
     dividends_complete = bool(payload.get("dividends_complete_since_inception", False))
     actions_complete = bool(payload.get("corporate_actions_complete_since_inception", False))
+    structural_problem = False
 
+    if trade_dates and min(trade_dates) < inception:
+        warnings.append("存在早于开户日的交易：开户日可能有误，或混入了其他账户数据")
+        structural_problem = True
     if not coverage_ok:
         warnings.append("历史覆盖未被证明从开户日连续延伸至 as-of 日期")
     if not shares_reconciled:
         warnings.append("历史交易重建股数与 IBKR 当前持仓不一致")
+    if negative_dates and not allow_short:
+        warnings.append(
+            "按日期重建的持仓在 " + ", ".join(negative_dates[:5])
+            + " 出现负数：通常意味着缺失早期买入、转入持仓或公司行动"
+        )
+        structural_problem = True
+    if current_shares < ZERO and not allow_short:
+        warnings.append("当前持仓为负数（空头）；本脚本的摊薄成本口径只适用于多头")
+        structural_problem = True
 
-    if trades_complete and shares_reconciled and dividends_complete and actions_complete:
+    if structural_problem:
+        level = "C"
+    elif trades_complete and shares_reconciled and dividends_complete and actions_complete:
         level = "A"
-        result_label = "完整开户以来经济成本"
     elif trades_complete and shares_reconciled:
         level = "B"
-        result_label = "开户以来完整交易成本（分红或公司行动完整性有限）"
     else:
         level = "C"
-        result_label = "基于当前可获得历史的估算值"
+    result_label = {
+        "A": "完整开户以来经济成本",
+        "B": "开户以来完整交易成本（分红或公司行动完整性有限）",
+        "C": "基于当前可获得历史的估算值",
+    }[level]
 
-    profit_nic = buy_cash_outflow + total_commission - sell_cash_inflow
+    profit_nic = buy_cash_outflow + total_trading_fees - sell_cash_inflow - corporate_action_cash
     remaining_nic = profit_nic - net_dividends
-    denominator = buy_cash_outflow + total_commission
-    recovery_ratio = None if denominator == ZERO else (sell_cash_inflow + net_dividends) / denominator
+    denominator = buy_cash_outflow + total_trading_fees
+    recovery_ratio = (
+        None
+        if denominator == ZERO
+        else (sell_cash_inflow + corporate_action_cash + net_dividends) / denominator
+    )
     lifetime_average_buy_price = (
         None
-        if total_buy_quantity == ZERO
-        else (buy_cash_outflow + buy_commission) / total_buy_quantity
+        if split_adjusted_buy_quantity == ZERO
+        else (buy_cash_outflow + buy_commission + buy_other_fees) / split_adjusted_buy_quantity
     )
 
     if abs(current_shares) <= tolerance:
@@ -222,13 +342,13 @@ def calculate_adjusted_cost(payload: dict[str, Any]) -> dict[str, Any]:
     else:
         profit_adjusted_cost = profit_nic / current_shares
         raw_dividend_cost = remaining_nic / current_shares
-        dividend_adjusted_cost = raw_dividend_cost if dividends_complete else None
-        partial_dividend_estimate = raw_dividend_cost if not dividends_complete and dividends else None
+        dividend_adjusted_cost = raw_dividend_cost if level == "A" else None
+        partial_dividend_estimate = raw_dividend_cost if level != "A" and dividends else None
         lifetime_net_cash_result = None
         if not dividends_complete:
             warnings.append("分红现金流未完整覆盖；Dividend Adjusted Cost 不作为完整结果")
 
-    trade_dates = sorted(item[0] for item in dated_trades)
+    sorted_dates = sorted(trade_dates)
     corporate_action_adjustment = reconstructed_shares - total_buy_quantity + total_sell_quantity
 
     return {
@@ -236,25 +356,30 @@ def calculate_adjusted_cost(payload: dict[str, Any]) -> dict[str, Any]:
         "base_currency": base_currency,
         "as_of_date": as_of.isoformat(),
         "account_inception_date": inception.isoformat(),
-        "first_trade_date": trade_dates[0].isoformat() if trade_dates else None,
-        "last_trade_date": trade_dates[-1].isoformat() if trade_dates else None,
+        "first_trade_date": sorted_dates[0].isoformat() if sorted_dates else None,
+        "last_trade_date": sorted_dates[-1].isoformat() if sorted_dates else None,
         "history_coverage_start": coverage_start.isoformat() if coverage_start else None,
         "history_coverage_end": coverage_end.isoformat() if coverage_end else None,
         "data_completeness_level": level,
         "result_label": result_label,
         "total_buy_quantity": _json_number(total_buy_quantity),
+        "split_adjusted_total_buy_quantity": _json_number(split_adjusted_buy_quantity),
         "total_sell_quantity": _json_number(total_sell_quantity),
         "buy_cash_outflow": _json_number(buy_cash_outflow),
         "sell_cash_inflow": _json_number(sell_cash_inflow),
+        "corporate_action_cash_inflow": _json_number(corporate_action_cash),
         "total_buy_commission": _json_number(buy_commission),
         "total_sell_commission": _json_number(sell_commission),
         "total_commission": _json_number(total_commission),
+        "total_other_fees": _json_number(total_other_fees),
+        "total_trading_fees": _json_number(total_trading_fees),
         "net_dividends": _json_number(net_dividends),
         "current_shares": _json_number(current_shares),
         "reconstructed_shares": _json_number(reconstructed_shares),
         "corporate_actions_adjustment": _json_number(corporate_action_adjustment),
         "share_reconciliation_difference": _json_number(share_difference),
         "shares_reconciled": shares_reconciled,
+        "negative_running_position_dates": negative_dates,
         "lifetime_average_buy_price": _json_number(lifetime_average_buy_price),
         "profit_adjusted_cost": _json_number(profit_adjusted_cost),
         "profit_adjusted_cost_complete": level in {"A", "B"},
@@ -276,7 +401,7 @@ def _load(path: str) -> dict[str, Any]:
 
 
 def main(argv: Iterable[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="计算 IBKR 开户以来个股/ETF 经济成本")
+    parser = argparse.ArgumentParser(description="计算 IBKR 开户以来个股/ETF 经济成本（仅标准库，无网络访问）")
     parser.add_argument("input", help="输入 JSON 文件；使用 - 从 stdin 读取")
     parser.add_argument("--pretty", action="store_true", help="格式化 JSON 输出")
     args = parser.parse_args(argv)

@@ -1,11 +1,22 @@
 ---
 name: personal-investment-analyst
-description: 面向个人长期投资者的公司基本面估值与 IBKR 持仓分析。用于个股/ETF 估值、双语三表联动 DCF Excel、财报与指引复盘，以及基于 IBKR 开户以来完整交易现金流计算真实经济成本、摊薄成本和仓位风险；不用于纯技术分析或无法访问账户时猜测个人持仓。
+description: 为个人长期投资者做公司基本面估值与 IBKR 持仓成本分析：个股/ETF 估值与合理价值、双语三表联动 DCF Excel、财报与指引复盘，以及基于 IBKR 开户以来完整交易现金流的真实经济成本、利润摊薄成本和仓位风险。Use for stock or ETF valuation, fair value, DCF or three-statement models, earnings reviews, and Interactive Brokers (IBKR) lifetime cost basis, adjusted cost or position sizing. 不用于纯技术分析、短线择时，或在无法读取账户数据时猜测个人持仓。
 ---
 
 # Personal Investment Analyst
 
-默认以简体中文交付。公司名、Ticker 和财报原始字段保留英文；专业术语首次写作“中文名称（英文缩写）”，之后可只用缩写。
+默认以简体中文交付；用户用其他语言提问时改用该语言。公司名、Ticker 和财报原始字段保留英文；专业术语首次写作“中文名称（英文缩写）”，之后可只用缩写。
+
+## 运行环境与跨平台约定
+
+本 Skill 遵循 Agent Skills 开放格式，可在 Claude（Claude Code、Claude 桌面端/网页端）、Google Antigravity（App、IDE、CLI）与 Codex 中使用。正文只描述所需能力，不依赖任何平台的专有工具名。
+
+- **路径**：文中 `scripts/…`、`references/…` 均相对于本 `SKILL.md` 所在目录（下称 `<SKILL_DIR>`），不是当前工作区。执行前先确定 `<SKILL_DIR>` 的绝对路径，再运行 `python3 <SKILL_DIR>/scripts/<name>.py`；Windows 上 `python3` 不存在时改用 `python` 或 `py -3`。
+- **脚本**：只依赖 Python 3.9+ 标准库，无网络访问，均支持 `--help`。把脚本当黑盒调用：先看 `--help` 和下文引用的数据约定，不要改写脚本或手工重算其公式。
+- **中间文件**：JSON 输入/输出与工作簿写入当前工作区（如 `outputs/`）或临时目录，不写进 `<SKILL_DIR>`；含账户数据的文件不得提交到版本库。
+- **能力发现**：联网检索、网页抓取、浏览器、MCP 服务器和文件交付方式因平台而异。按能力选择工具（例如“能检索网页的工具”“能读取 IBKR 账户的 MCP”），不要假设某个工具名存在。没有联网能力时，按“最新财报时效性门槛”第 5 条降级为暂定估值。
+- **Excel 工具链**：平台提供电子表格/xlsx Skill 时遵循其流程；否则用 Python `openpyxl` 写入带公式的工作簿，再用 LibreOffice 无界面模式重算并转 PDF 做视觉复核。缺少重算引擎时，必须说明“公式未经计算引擎验证”，不得声称已通过错误值扫描或视觉复核。
+- **交付**：对话式环境以文件附件交付；IDE/CLI 环境写入工作区并给出文件路径。
 
 ## 最高优先级不变量
 
@@ -41,7 +52,7 @@ DCF 不得把估值日之前已经过去的现金流再次作为未来现金流�
 
 按以下顺序取数，并为重要数字标注来源、报告期/截至日与币种：
 
-1. 可用的 Daloopa MCP / Daloopa Plugin；
+1. 当前环境已连接的专业财务数据 MCP/插件（如 Daloopa）；
 2. SEC 文件与公司 Investor Relations；
 3. 可靠的一手或专业市场数据源；
 4. Web Search。
@@ -68,7 +79,7 @@ DCF 不得把估值日之前已经过去的现金流再次作为未来现金流�
 - 为确定开户日所需的 Account Performance / inception 信息；
 - 需要时读取 Current Price、Price History、Activity Statement / Flex Query、Dividends、Corporate Actions、Transfers。
 
-禁止根据历史对话猜当前仓位。只做完成请求所需的只读访问；若没有已连接的 IBKR 能力，说明无法验证真实账户数据，并请求用户导出 Activity Statement/Flex Query，而不是编造。
+禁止根据历史对话或记忆猜当前仓位。只做完成请求所需的只读访问；若没有已连接的 IBKR 能力，说明无法验证真实账户数据，并请用户导出 Flex Query XML（推荐，每份最长 365 天，需覆盖开户日至今）或 Activity Statement，而不是编造。用户提供 Flex Query XML 时，先运行 `scripts/parse_ibkr_flex.py` 生成批次 JSON；Activity Statement CSV 需按 [数据完整性](references/ibkr-data-completeness.md) 第 6 节的字段约定手工整理。
 
 本 Skill 不携带 IBKR 登录凭证或账户连接器。安装后必须连接用户自己的 IBKR 数据源才能读取真实账户；需要配置接入或文件导入时读取 [IBKR 连接与隐私](references/ibkr-connection-and-privacy.md)。所有认证、Token 和报表仅保存在用户自己的环境，不得写入 Skill、报告或版本库。
 
@@ -82,7 +93,7 @@ DCF 不得把估值日之前已经过去的现金流再次作为未来现金流�
 4. 合并批次、去重、检查时间缺口，并按日期重建 `买入股数 - 卖出股数 ± 公司行动调整`。
 5. 将重建股数与当前 IBKR Position 对账；不一致时立即停止使用“完整摊薄成本”措辞。
 6. 核验手续费、实际税后分红、公司行动、转仓/外部转入、币种与逐笔历史 FX。
-7. 运行 `scripts/reconcile_ibkr_history.py` 合并批次，再运行 `scripts/calculate_adjusted_cost.py` 做确定性计算；不得在心算或表格转录中改写公式。
+7. 运行 `scripts/reconcile_ibkr_history.py` 合并批次并完成计算（它内部调用 `calculate_adjusted_cost.py`；已有单一完整区间时可直接运行后者）。只有在逐项核验覆盖区间、分红和公司行动后，才把对应的 `*_complete_since_inception` 设为 `true`；解析器输出默认全为 `false`。不得在心算或表格转录中改写公式。
 8. 按 Level A/B/C 披露完整性。Level C 的数值只能称“基于当前可获得历史的估算值”。
 
 ## 分析执行
@@ -95,7 +106,7 @@ DCF 不得把估值日之前已经过去的现金流再次作为未来现金流�
 
 ## 双语三表 DCF Excel 强制规则
 
-普通经营公司进入估值模式或综合模式且需要 DCF 时，默认生成一个可下载的 `.xlsx` 工作簿；只有用户明确要求“仅文字”、运行环境确实无法创建工作簿，或行业本身不适合三表 UFCF DCF 时才可省略，并说明原因。生成前必须读取 [双语三表 DCF 工作簿](references/three-statement-dcf-workbook.md)；若环境提供 spreadsheet/Excel artifact skill，同时读取并遵守其完整创建、渲染和校验流程。
+普通经营公司进入估值模式或综合模式且需要 DCF 时，默认生成一个可下载的 `.xlsx` 工作簿；只有用户明确要求“仅文字”或“快速判断”、运行环境确实无法创建工作簿，或行业本身不适合三表 UFCF DCF 时才可省略，并说明原因。生成前必须读取 [双语三表 DCF 工作簿](references/three-statement-dcf-workbook.md)；工具链按上文“运行环境与跨平台约定”选择，若环境提供电子表格/xlsx Skill，同时读取并遵守其完整创建、渲染和校验流程。
 
 工作簿必须满足：
 
@@ -108,7 +119,7 @@ DCF 不得把估值日之前已经过去的现金流再次作为未来现金流�
 - 保留专业建模颜色：蓝字为硬编码输入、黑字为公式、绿字为跨表链接；假设使用浅黄底，关键小计和输出使用浅蓝底；
 - Sources 页记录完整 URL、来源名称、报告期/截至日与币种。使用残差科目、口径简化、汇率、Beta、ERP、WACC overlay 或其他人工判断时明确标为模型假设，不得伪装成公司披露；
 - 至少输出 5×5 `WACC × Terminal Growth` 敏感性、Bear/Base/Bull 独立情景、Gordon Growth 终值、Exit Multiple 交叉验证及终值占 EV 比例；
-- 导出前扫描 `#REF!`、`#DIV/0!`、`#VALUE!`、`#NAME?`、`#N/A`，检查关键结果区，并渲染每个工作表做视觉复核；最终报告提供工作簿下载链接和模型截至日。
+- 导出前扫描 `#REF!`、`#DIV/0!`、`#VALUE!`、`#NAME?`、`#N/A`，检查关键结果区，并渲染每个工作表做视觉复核；最终报告提供工作簿下载链接或文件路径，以及模型截至日。
 
 ## 最终校验与输出
 
@@ -119,7 +130,7 @@ DCF 不得把估值日之前已经过去的现金流再次作为未来现金流�
 - Price Snapshot 包含完整日期、时间、时区、来源和 `Close / Last / Delayed` 类型；只有日期不得标记为完整市场快照；
 - DCF 展示 WACC、Terminal Value、DCF Bridge、WACC × Terminal Growth 敏感性和三情景；
 - 对普通经营公司的 DCF，双语三表 Excel 已生成并通过公式错误扫描、三表勾稽和逐表视觉复核，或已明确说明无法交付的原因；
-- 对完整三表 DCF，从工作簿组装时点、会计口径、WACC、终值、价格快照和必备功能的 JSON 审计载荷，运行 `scripts/validate_dcf_model_contract.py`；其 `FAIL` 不得交付，`PASS WITH WARNINGS` 必须在 Cover 和结论披露。该验证不替代 Excel 公式错误扫描和视觉复核；
+- 对完整三表 DCF，按 [双语三表 DCF 工作簿](references/three-statement-dcf-workbook.md) 第 8 节的字段清单，从工作簿组装 JSON 审计载荷并运行 `scripts/validate_dcf_model_contract.py`；其 `FAIL` 不得交付，`PASS WITH WARNINGS` 必须在 Cover 和结论披露。该验证不替代 Excel 公式错误扫描和视觉复核；
 - 同行选择解释业务、规模、增长和利润率可比性；
 - IBKR 成本表显示开户日、首笔交易、覆盖区间、完整性等级、股数差异；
 - 明确区分 IBKR Average Cost、Lifetime Average Buy Price、Profit Adjusted Cost 与 Dividend Adjusted Cost；
