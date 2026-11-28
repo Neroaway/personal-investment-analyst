@@ -48,6 +48,7 @@ def valid_tsm_payload():
         "selected_wacc": 0.109,
         "risk_overlay": 0.0,
         "risk_overlay_documented": False,
+        "terminal_growth": 0.03,
         "terminal_value_to_ev": 0.74,
         "terminal_economics_consistent": True,
         "price_snapshot": {
@@ -66,15 +67,10 @@ def valid_tsm_payload():
             "wacc_terminal_growth_sensitivity": True,
             "ufcf": True,
             "mid_year_convention": True,
+            "gordon_growth_terminal_value": True,
+            "exit_multiple_cross_check": True,
+            "is_adr": True,
             "adr_ratio": 5,
-        },
-        "tsm_regression_assumptions": {
-            "2026_revenue_assumption_retained": True,
-            "2026_gross_margin_assumption_retained": True,
-            "2026_capex_assumption_retained": True,
-            "risk_free_rate": 0.0479,
-            "terminal_growth": 0.03,
-            "wacc": 0.109,
         },
     }
 
@@ -163,14 +159,16 @@ class DcfModelContractTests(unittest.TestCase):
         payload["price_snapshot"].pop("timezone")
         self.assertEqual(validate_dcf_contract(payload)["status"], "FAIL")
 
-    def test_12_preserves_required_framework_and_tsm_fixture_inputs(self):
+    def test_12_non_adr_company_does_not_need_adr_ratio(self):
         payload = valid_tsm_payload()
+        payload["features"].pop("is_adr")
+        payload["features"].pop("adr_ratio")
+        self.assertEqual(validate_dcf_contract(payload)["status"], "PASS")
+
+        payload["features"]["is_adr"] = True
         result = validate_dcf_contract(payload)
-        self.assertEqual(result["status"], "PASS")
-        self.assertEqual(payload["features"]["adr_ratio"], 5)
-        self.assertEqual(payload["tsm_regression_assumptions"]["risk_free_rate"], 0.0479)
-        self.assertEqual(payload["tsm_regression_assumptions"]["terminal_growth"], 0.03)
-        self.assertEqual(payload["tsm_regression_assumptions"]["wacc"], 0.109)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertTrue(any("adr_ratio" in item for item in result["errors"]))
 
     def test_13_latest_filing_must_be_verified_and_incorporated(self):
         payload = valid_tsm_payload()
@@ -186,6 +184,38 @@ class DcfModelContractTests(unittest.TestCase):
     def test_14_latest_period_must_drive_balance_sheet(self):
         payload = valid_tsm_payload()
         payload["latest_reported_balance_sheet_date"] = "2026-03-31"
+        self.assertEqual(validate_dcf_contract(payload)["status"], "FAIL")
+
+
+    def test_15_terminal_growth_must_be_below_wacc(self):
+        payload = valid_tsm_payload()
+        payload["terminal_growth"] = 0.109
+        self.assertEqual(validate_dcf_contract(payload)["status"], "FAIL")
+        payload.pop("terminal_growth")
+        self.assertEqual(validate_dcf_contract(payload)["status"], "FAIL")
+
+    def test_16_historical_valuation_rejects_look_ahead_filing(self):
+        payload = valid_tsm_payload()
+        payload["valuation_date"] = "2026-07-01"
+        result = validate_dcf_contract(payload)
+        self.assertEqual(result["status"], "FAIL")
+        self.assertTrue(any("look-ahead" in item for item in result["errors"]))
+
+    def test_17_discount_cannot_be_labeled_premium(self):
+        payload = valid_tsm_payload()
+        payload["current_price"] = 200.0
+        self.assertEqual(validate_dcf_contract(payload)["status"], "FAIL")
+        payload["discount_premium_label"] = "Margin of Safety"
+        self.assertEqual(validate_dcf_contract(payload)["status"], "PASS")
+
+    def test_18_exit_multiple_cross_check_is_required(self):
+        payload = valid_tsm_payload()
+        payload["features"]["exit_multiple_cross_check"] = False
+        self.assertEqual(validate_dcf_contract(payload)["status"], "FAIL")
+
+    def test_19_non_numeric_inputs_fail_instead_of_crashing(self):
+        payload = valid_tsm_payload()
+        payload["eps_reconciliation_difference"] = "n/a"
         self.assertEqual(validate_dcf_contract(payload)["status"], "FAIL")
 
 

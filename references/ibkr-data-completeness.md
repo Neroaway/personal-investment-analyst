@@ -48,6 +48,26 @@
 
 ## 6. 脚本数据约定
 
-`calculate_adjusted_cost.py` 接收 JSON：开户日、as-of、覆盖区间、symbol、trades、current_position，可选 dividends/corporate_actions 和完整性布尔值。`cash_flow`/`gross_amount` 视为不含 commission 的证券 gross cash；若提供 quantity×price，脚本以逐笔换算后 gross 为准。外币记录需 `fx_rate_to_base`。
+三个脚本均只用 Python 标准库、无网络访问、支持 `--help`。路径相对于 Skill 根目录。
 
-`reconcile_ibkr_history.py` 接收多个 `trade_batches`，检查区间、合并去重后调用计算器。脚本验证已获取数据，不替代从 IBKR 主动拉取数据。
+**`parse_ibkr_flex.py`**：输入一个或多个 Flex Query XML（推荐勾选 Account Information、Trades（Execution 级别）、Open Positions、Cash Transactions、Corporate Actions、Transfers；每份最长 365 天）。每个 FlexStatement 生成一个批次，覆盖区间取 `fromDate..toDate`；开户日取 `AccountInformation.dateOpened`。自动剔除 ORDER/CLOSED_LOT/汇总行与取消/更正交易（后者列入 `cancelled_or_corrected_trades` 待核）。三个 `*_complete_since_inception` 恒为 `false`，必须在核验后人工改为 `true`。公司行动的 `share_adjustment` 直接取自 Flex `quantity`，拆股/合股应逐条改为 `ratio`。
+
+**`reconcile_ibkr_history.py`**：接收 `trade_batches`（每批 `coverage_start`、`coverage_end`、`trades`）及下列计算器字段。`execution_id`/`trade_id` 相同即视为重复（含同批次内）；无 ID 时用组合键，并按“单批次最大出现次数”保留，以免误删真实的同价同量成交。调用方传入的 `history_has_gaps: true` 不会被覆盖。交易日期不在所属批次覆盖区间内会告警。
+
+**`calculate_adjusted_cost.py`** 输入字段：
+
+| 字段 | 说明 |
+|---|---|
+| `account_inception_date`、`as_of_date` | 必填/建议；接受 `YYYY-MM-DD`、`YYYYMMDD`、`YYYYMMDD;HHMMSS`、`YYYY-MM-DD, HH:MM:SS` |
+| `history_coverage_start/end`、`history_has_gaps` | 覆盖证明；reconcile 会自动填写 |
+| `symbol`、`base_currency` | 未指定 symbol 且交易含多个证券时报错 |
+| `trades[]` | `date`、`side`（BUY/BOT/B、SELL/SLD/S）、`quantity`、`price`、可选 `gross_amount`/`cash_flow`（不含佣金的证券金额，优先于 quantity×price×`multiplier`）、`commission`、`commission_currency`、`commission_fx_rate_to_base`、`fees`（监管费、印花税等其他交易费用）、`currency`、`fx_rate_to_base`、`execution_id` |
+| `dividends[]` | 优先 `net_amount`（税后实际到账，预扣税可作负数单列）；或 `amount` + `withholding_tax`；只有 `amount` 时需 `is_net: true`，否则告警 |
+| `corporate_actions[]` | `ratio`（4:1 拆股填 4，1:10 合股填 0.1）或 `share_adjustment`；可选 `cash_amount`（零股折现、资本返还等现金回收） |
+| `current_position` | `{"quantity": …}` |
+| `*_complete_since_inception` | 交易、分红、公司行动完整性断言，仅在核验后为 `true` |
+| `allow_short_positions` | 默认 `false`；为 `false` 时持仓日终为负或当前为空头会降为 Level C |
+
+gross 与 quantity×price 差异超过 0.5% 时告警（常见原因是误把含佣金的 IBKR `netCash` 当成 gross）。外币记录必须带逐笔 `fx_rate_to_base`，否则报错。
+
+脚本验证已获取的数据，不替代从 IBKR 主动拉取数据。

@@ -12,7 +12,9 @@
 - `Sell Cash Inflow = Σ(Sell Quantity × Sell Price)`，不含手续费
 - `Total Buy Commission = Σ Buy Commission`
 - `Total Sell Commission = Σ Sell Commission`
-- `Total Trading Fees = Σ All Relevant Trading Fees`
+- `Total Other Fees = Σ 监管费、交易税/印花税等可明确归属于该证券的其他交易费用`
+- `Total Trading Fees = Total Buy Commission + Total Sell Commission + Total Other Fees`
+- `Corporate Action Cash = Σ 零股折现、资本返还等公司行动现金回收`
 - `Lifetime Net Dividends = Σ 该证券实际税后到账分红`
 
 使用 IBKR 报表中的已折算 gross/cash amount 时，确认其是否已含 commission，避免重复。税、ADR fee 等只在可明确归属于该证券且口径一致时纳入，并单独解释。
@@ -21,19 +23,21 @@
 
 `IBKR Average Cost`：IBKR 当前剩余持仓的券商账面均价，直接读取。
 
-`Lifetime Average Buy Price = (Buy Cash Outflow + Buy Commissions) / Total Buy Quantity`
+`Lifetime Average Buy Price = (Buy Cash Outflow + Buy Commissions + Buy Other Fees) / Split-adjusted Total Buy Quantity`
 
-`Profit Adjusted Cost = (Buy Cash Outflow + Total Trading Fees - Sell Cash Inflow) / Current Shares`
+拆股/合股后按比例调整累计买入股数，否则历史均价与当前股价不可比。
 
-`Dividend Adjusted Cost = (Buy Cash Outflow + Total Trading Fees - Sell Cash Inflow - Net Dividends) / Current Shares`
+`Profit Adjusted Cost = (Buy Cash Outflow + Total Trading Fees - Sell Cash Inflow - Corporate Action Cash) / Current Shares`
 
-Profit Adjusted Cost 只在 Trades 完整且股数对账一致时可作为完整结果。Dividend Adjusted Cost 还要求开户以来实际净分红完整。结果允许为负数：这表示累计卖出及分红已超过历史投入，剩余持仓已收回本金。
+`Dividend Adjusted Cost = (Buy Cash Outflow + Total Trading Fees - Sell Cash Inflow - Corporate Action Cash - Net Dividends) / Current Shares`
+
+Profit Adjusted Cost 只在 Trades 完整且股数对账一致时可作为完整结果。Dividend Adjusted Cost 只在 Level A（交易、实际净分红与公司行动均完整）时作为完整结果；其他等级只输出 `partial_dividend_adjusted_cost_estimate` 并标注“估算”。结果允许为负数：这表示累计卖出及分红已超过历史投入，剩余持仓已收回本金。
 
 ## 3. 资本回收与安全垫
 
-`Lifetime Net Invested Capital = Buy Cash Outflow + Total Trading Fees - Sell Cash Inflow - Net Dividends`
+`Lifetime Net Invested Capital = Buy Cash Outflow + Total Trading Fees - Sell Cash Inflow - Corporate Action Cash - Net Dividends`
 
-`Capital Recovery Ratio = (Sell Cash Inflow + Net Dividends) / (Buy Cash Outflow + Total Trading Fees)`
+`Capital Recovery Ratio = (Sell Cash Inflow + Corporate Action Cash + Net Dividends) / (Buy Cash Outflow + Total Trading Fees)`
 
 解释口径：<50% 回收较少；50%–100% 已回收部分本金；=100% 本金全部收回；>100% 累计现金回收超过历史投入。该阈值是描述，不是自动买卖信号。
 
@@ -45,7 +49,7 @@ Profit Adjusted Cost 只在 Trades 完整且股数对账一致时可作为完整
 
 不得除以零；Profit/Dividend Adjusted Cost 输出 null/“不适用”。改为：
 
-`Lifetime Net Cash Result = Sell Cash Inflow + Net Dividends - Buy Cash Outflow - Total Trading Fees`
+`Lifetime Net Cash Result = Sell Cash Inflow + Corporate Action Cash + Net Dividends - Buy Cash Outflow - Total Trading Fees`
 
 说明“当前已经清仓，因此不存在当前每股摊薄成本”。历史记录继续保留；未来重新买入仍承接开户以来全部现金流。
 

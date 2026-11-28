@@ -16,3 +16,6 @@ ibkr-config.*
 credentials.*
 secrets.*
 outputs/
+*flex*.xml
+*Flex*.xml
+*.ibkr.json
